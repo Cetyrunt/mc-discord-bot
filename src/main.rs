@@ -8,7 +8,8 @@ use serenity::prelude::*;
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{interval, sleep};
+use tokio::sync::RwLock;
+use tokio::time::sleep;
 
 struct Handler;
 
@@ -20,108 +21,98 @@ impl TypeMapKey for McClientKey {
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
-        println!("[INFO] {} connected!", ready.user.name);
+        println!("{} is connected!", ready.user.name);
 
-        // Validate and parse environment variables safely
-        let channel_id: ChannelId = match env::var("STATUS_CHANNEL_ID") {
-            Ok(id_str) => match id_str.parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("[ERROR] STATUS_CHANNEL_ID is invalid");
-                    return;
-                }
-            },
-            Err(_) => {
-                eprintln!("[ERROR] STATUS_CHANNEL_ID not set");
-                return;
-            }
-        };
-
-        let server_ip = match env::var("SERVER_IP") {
-            Ok(ip) => ip,
-            Err(_) => {
-                eprintln!("[ERROR] SERVER_IP not set");
-                return;
-            }
-        };
-
-        let show_players = env::var("SHOW_PLAYERS")
-            .map(|v| v == "true")
-            .unwrap_or(false); // optional privacy toggle
+        let channel_id: ChannelId = env::var("STATUS_CHANNEL_ID")
+            .expect("Expected STATUS_CHANNEL_ID in .env")
+            .parse()
+            .expect("Invalid CHANNEL_ID");
 
         let mc_client = {
             let data_read = ctx.data.read().await;
-            match data_read.get::<McClientKey>() {
-                Some(client) => client.clone(),
-                None => {
-                    eprintln!("[ERROR] McClient not found in data");
-                    return;
-                }
-            }
+            data_read
+                .get::<McClientKey>()
+                .expect("McClient not found")
+                .clone()
         };
 
         let http = ctx.http.clone();
 
-        // Send initial message
         let initial_message = match channel_id.say(&http, "Fetching server status...").await {
             Ok(msg) => msg,
             Err(e) => {
-                eprintln!("[ERROR] Failed to send initial message: {:?}", e);
+                eprintln!("Failed to send initial message: {:?}", e);
                 return;
             }
         };
 
         let message_id = initial_message.id;
 
-        tokio::spawn(async move {
-            let mut interval = interval(Duration::from_mins(5)); //5 minute interval
-            loop {
-                interval.tick().await;
+        // Keep track of last sent message
+        let last_message = Arc::new(RwLock::new(String::new()));
+        let last_message_clone = last_message.clone();
+        let mc_client_clone = mc_client.clone();
 
-                let status_result = mc_client.ping(&server_ip, ServerEdition::Java).await;
+        tokio::spawn(async move {
+            loop {
+                // Poll the server
+                let server_ip = match env::var("SERVER_IP") {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        eprintln!("SERVER_IP not set in environment");
+                        sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+
+                let status_result = mc_client_clone.ping(&server_ip, ServerEdition::Java).await;
 
                 let message_content = match status_result {
                     Ok(status) => {
                         let mut response = String::new();
 
-                        if show_players {
-                            if let ServerData::Java(java) = &status.data {
-                                match &java.players.sample {
-                                    Some(players) if !players.is_empty() => {
-                                        response
-                                            .push_str(":busts_in_silhouette: Online players:\n");
-                                        for p in players {
-                                            response.push_str(&format!("- {}\n", p.name));
-                                        }
+                        if let ServerData::Java(java) = &status.data {
+                            match &java.players.sample {
+                                Some(players) if !players.is_empty() => {
+                                    response.push_str(":busts_in_silhouette: - Online players:\n");
+                                    for p in players {
+                                        response.push_str(&format!("- {}\n", p.name));
                                     }
-                                    _ => response.push_str("Player list not available"),
+                                }
+                                _ => {
+                                    match status.players() {
+                                        Some((online, _)) if online == 0 => {
+                                            response.push_str(":cry: - Nobody Online\n");
+                                        }
+                                        _ => response.push_str("Player list not available"),
+                                    }
                                 }
                             }
                         }
 
-                        format!(":green_circle: Server is ONLINE\n{}", response)
+                        format!(":green_circle: - Server is ONLINE\n{}", response)
                     }
-                    Err(_) => ":red_circle: Server is OFFLINE".to_string(),
+                    Err(_) => ":red_circle: - Server is OFFLINE".to_string(),
                 };
 
-                if let Err(e) = channel_id
-                    .edit_message(
-                        &http,
-                        message_id,
-                        EditMessage::new().content(message_content.clone()),
-                    )
-                    .await
-                {
-                    eprintln!("[WARN] Failed to edit status message: {:?}, retrying...", e);
-                    sleep(Duration::from_secs(5)).await;
-                    let _ = channel_id
+                // Only update Discord if content changed
+                let mut last = last_message_clone.write().await;
+                if *last != message_content {
+                    if let Err(e) = channel_id
                         .edit_message(
                             &http,
                             message_id,
-                            EditMessage::new().content(message_content.clone()),
+                            EditMessage::new().content(&message_content),
                         )
-                        .await;
+                        .await
+                    {
+                        eprintln!("Failed to edit status message: {:?}", e);
+                    } else {
+                        *last = message_content;
+                    }
                 }
+
+                sleep(Duration::from_secs(5)).await; // still poll to detect changes
             }
         });
     }
@@ -130,27 +121,14 @@ impl EventHandler for Handler {
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-
-    let token = match env::var("DISCORD_TOKEN") {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("[ERROR] DISCORD_TOKEN not set");
-            return;
-        }
-    };
+    let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
 
     let intents = GatewayIntents::empty();
 
-    let mut client = match Client::builder(&token, intents)
+    let mut client = Client::builder(&token, intents)
         .event_handler(Handler)
         .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[ERROR] Failed to create client: {:?}", e);
-            return;
-        }
-    };
+        .expect("Error creating client");
 
     let mc_client = Arc::new(
         McClient::new()
@@ -163,7 +141,7 @@ async fn main() {
         data.insert::<McClientKey>(mc_client);
     }
 
-    if let Err(e) = client.start().await {
-        eprintln!("[ERROR] Client error: {:?}", e);
+    if let Err(why) = client.start().await {
+        println!("Client error: {:?}", why);
     }
 }
